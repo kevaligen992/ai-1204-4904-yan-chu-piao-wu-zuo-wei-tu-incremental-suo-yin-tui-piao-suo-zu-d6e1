@@ -17,7 +17,11 @@ from ticket_seat_index.hold_tombstone_writer.service import HoldTombstoneWriterS
 from ticket_seat_index.manifest_epoch_switch.contracts import EpochConflictError, StaleVersionError
 from ticket_seat_index.manifest_epoch_switch.service import ManifestEpochSwitchService
 from ticket_seat_index.seat_delta_ingestor.service import SeatDeltaIngestorService
-from ticket_seat_index.seat_rollback_engine.contracts import CacheGraphCycleError
+from ticket_seat_index.seat_rollback_engine.contracts import (
+    CacheGraphCycleError,
+    RolledBackEpochReactivatedError,
+    WrongPriceScope,
+)
 from ticket_seat_index.seat_rollback_engine.service import SeatRollbackEngineService
 from ticket_seat_index.ticketing_index_audit.service import TicketingIndexAuditService
 from ticket_seat_index.zone_posting_builder.service import ZonePostingBuilderService
@@ -31,12 +35,47 @@ ROUTE_TABLE: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/epochs", "summary": "List persisted epochs for a show (M3)"},
     {"method": "POST", "path": "/api/tombstones/hold", "summary": "Write epoch-bound hold lock tombstone (M4)"},
     {"method": "POST", "path": "/api/tombstones/release", "summary": "Release hold tombstone on refund (M4)"},
-    {"method": "POST", "path": "/api/rollback/execute", "summary": "Execute emergency epoch rollback (M5)"},
+    {"method": "POST", "path": "/api/rollback/execute", "summary": "Execute idempotent scoped emergency rollback and issue per-seat voucher (M5)"},
+    {"method": "POST", "path": "/api/rollback/issue", "summary": "Credential issuance alias for /api/rollback/execute (M5)"},
+    {"method": "POST", "path": "/api/rollback/adjudicate", "summary": "Dry-run rollback blast-radius ruling and per-seat disposition (M5)"},
+    {"method": "GET", "path": "/api/rollback/vouchers", "summary": "List rollback vouchers for a show (M5)"},
+    {"method": "GET", "path": "/api/rollback/orders", "summary": "Fetch one rollback credential by rollback_no idempotency key (M5)"},
     {"method": "POST", "path": "/api/cache/validate", "summary": "Validate stage cache fingerprint (M5)"},
     {"method": "POST", "path": "/api/search/query", "summary": "Search active epoch excluding tombstones (M6)"},
     {"method": "POST", "path": "/api/audit/reconcile", "summary": "Run cross-module seat conservation audit (M7)"},
     {"method": "POST", "path": "/api/audit/export", "summary": "Export atomic conservation JSON report (M7)"},
 ]
+
+
+def parse_rollback_scope_body(body: dict[str, Any]) -> tuple[str | None, WrongPriceScope | None]:
+    """Extract ``(scope_mode, WrongPriceScope)`` from a rollback request body.
+
+    Accepts a nested ``scope`` object plus flattened wrong-price criteria and the common
+    ``rollback_no`` aliases are handled by the caller.
+    """
+    raw_scope = body.get("scope")
+    scope_data: dict[str, Any] = dict(raw_scope) if isinstance(raw_scope, dict) else {}
+    for key in (
+        "zone_codes",
+        "wrong_zone_codes",
+        "zones",
+        "wrong_zones",
+        "price_band_codes",
+        "price_bands",
+        "wrong_price_bands",
+        "wrong_price_band_codes",
+        "price_min_yuan",
+        "price_max_yuan",
+        "wrong_price_min_yuan",
+        "wrong_price_max_yuan",
+        "seat_ids",
+        "wrong_seat_ids",
+    ):
+        if key in body and key not in scope_data:
+            scope_data[key] = body[key]
+    mode = body.get("scope_mode") or (raw_scope.get("mode") if isinstance(raw_scope, dict) else None)
+    scope = WrongPriceScope.from_dict(scope_data) if scope_data else None
+    return (str(mode) if mode else None), scope
 
 
 class SeatIndexAPIService:
@@ -191,13 +230,46 @@ class SeatIndexAPIService:
                 )
                 return 200, res.to_dict()
 
-            if verb == "POST" and path == "/api/rollback/execute":
+            if verb == "POST" and path in ("/api/rollback/execute", "/api/rollback/issue"):
+                scope_mode, scope = parse_rollback_scope_body(body)
+                rollback_no = body.get("rollback_no") or body.get("rollback_order_no") or body.get("order_no")
                 voucher = self.rollback.execute_emergency_rollback(
                     show_id=str(body["show_id"]),
                     target_epoch_id=int(body["target_epoch_id"]),
                     reason=str(body.get("reason", "emergency_rollback")),
                     expected_version=body.get("expected_version"),
+                    rollback_no=str(rollback_no) if rollback_no else None,
+                    scope=scope,
+                    scope_mode=scope_mode,
+                    as_of_ts=body.get("as_of_ts"),
                 )
+                return 200, voucher.to_dict()
+
+            if verb == "POST" and path == "/api/rollback/adjudicate":
+                scope_mode, scope = parse_rollback_scope_body(body)
+                decision = self.rollback.adjudicate_rollback_scope(
+                    show_id=str(body["show_id"]),
+                    target_epoch_id=int(body["target_epoch_id"]),
+                    scope=scope,
+                    scope_mode=scope_mode,
+                    as_of_ts=body.get("as_of_ts"),
+                )
+                return 200, decision.to_dict()
+
+            if verb == "GET" and path == "/api/rollback/vouchers":
+                show_id = query_params.get("show_id", "")
+                if not show_id:
+                    return 400, {"error": "show_id query parameter is required"}
+                vouchers = self.rollback.list_vouchers(show_id)
+                return 200, {"show_id": show_id, "vouchers": [v.to_dict() for v in vouchers]}
+
+            if verb == "GET" and path == "/api/rollback/orders":
+                rollback_no = query_params.get("rollback_no", "")
+                if not rollback_no:
+                    return 400, {"error": "rollback_no query parameter is required"}
+                voucher = self.rollback.get_voucher_by_rollback_no(rollback_no)
+                if voucher is None:
+                    return 404, {"error": f"No rollback voucher for rollback_no={rollback_no}"}
                 return 200, voucher.to_dict()
 
             if verb == "POST" and path == "/api/cache/validate":
@@ -248,10 +320,14 @@ class SeatIndexAPIService:
                 return 200, exported
 
             return 404, {"error": f"Route not found: {verb} {path}"}
-        except (EpochConflictError, StaleVersionError) as exc:
+        except (EpochConflictError, StaleVersionError, RolledBackEpochReactivatedError) as exc:
             return 409, {"error": str(exc), "reason_code": exc.reason_code}
         except (CacheGraphCycleError, KeyError, ValueError, TypeError) as exc:
-            return 400, {"error": str(exc)}
+            payload: dict[str, Any] = {"error": str(exc)}
+            reason_code = getattr(exc, "reason_code", None)
+            if reason_code:
+                payload["reason_code"] = reason_code
+            return 400, payload
 
 
 def create_http_server(

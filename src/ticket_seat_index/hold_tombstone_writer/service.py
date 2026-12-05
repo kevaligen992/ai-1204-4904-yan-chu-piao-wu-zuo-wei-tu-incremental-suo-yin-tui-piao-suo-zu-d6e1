@@ -116,6 +116,60 @@ class HoldTombstoneWriterService:
         """Invalidate active tombstones tied to epochs higher than `target_epoch_id`."""
         return self._registry.void_tombstones_above_epoch(show_id, target_epoch_id)
 
+    def list_active_holds_in_range_conn(
+        self,
+        conn: Any,
+        *,
+        show_id: str,
+        target_epoch_id: int,
+        current_epoch_id: int,
+    ) -> list[TombstoneRecord]:
+        """List active hold legs in the rollback epoch range using an outer transaction conn."""
+        return self._registry.list_active_holds_in_range_conn(
+            conn,
+            show_id=show_id,
+            target_epoch_id=target_epoch_id,
+            current_epoch_id=current_epoch_id,
+        )
+
+    def void_active_holds_above_conn(
+        self,
+        conn: Any,
+        *,
+        show_id: str,
+        target_epoch_id: int,
+    ) -> list[str]:
+        """Void all active range tombstones inside the outer rollback transaction."""
+        return self._registry.void_active_holds_above_conn(
+            conn, show_id=show_id, target_epoch_id=target_epoch_id
+        )
+
+    def insert_rebound_hold_conn(
+        self,
+        conn: Any,
+        *,
+        tombstone_id: str,
+        show_id: str,
+        epoch_id: int,
+        seat_id: str,
+        order_ref: str,
+        reason: str,
+        created_ts: float,
+        expires_ts: float,
+    ) -> int:
+        """Insert a migrated/split preserved-leg hold on the outer rollback transaction conn."""
+        return self._registry.insert_rebound_hold_conn(
+            conn,
+            tombstone_id=tombstone_id,
+            show_id=show_id,
+            epoch_id=epoch_id,
+            seat_id=seat_id,
+            order_ref=order_ref,
+            reason=reason,
+            created_ts=created_ts,
+            expires_ts=expires_ts,
+        )
+
     def filter_visible_seats(
         self,
         *,

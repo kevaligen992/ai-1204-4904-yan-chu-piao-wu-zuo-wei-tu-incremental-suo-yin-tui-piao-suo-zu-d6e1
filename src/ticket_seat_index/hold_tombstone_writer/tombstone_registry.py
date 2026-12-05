@@ -226,28 +226,99 @@ class TombstoneRegistry:
     def void_tombstones_above_epoch(self, show_id: str, target_epoch_id: int) -> list[str]:
         """Deactivate hold tombstones bound to rolled-back epochs > target_epoch_id."""
         with self.store.transaction() as conn:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT seat_id FROM seat_tombstones
-                WHERE show_id = ? AND epoch_id > ? AND active = 1
-                ORDER BY seat_id ASC
-                """,
-                (show_id, target_epoch_id),
-            ).fetchall()
-            voided_seats = [str(r["seat_id"]) for r in rows]
-            conn.execute(
-                """
-                UPDATE seat_tombstones
-                SET active = 0
-                WHERE show_id = ? AND epoch_id > ? AND active = 1
-                """,
-                (show_id, target_epoch_id),
-            )
-            conn.execute(
-                "UPDATE show_active_pointer SET tombstone_seq = tombstone_seq + 1 WHERE show_id = ?",
-                (show_id,),
-            )
-            return voided_seats
+            return self.void_active_holds_above_conn(conn, show_id=show_id, target_epoch_id=target_epoch_id)
+
+    def list_active_holds_in_range_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        show_id: str,
+        target_epoch_id: int,
+        current_epoch_id: int,
+    ) -> list[TombstoneRecord]:
+        """List active HOLD_LOCK legs bound to epochs in the rollback range (target, current]."""
+        rows = conn.execute(
+            """
+            SELECT * FROM seat_tombstones
+            WHERE show_id = ?
+              AND epoch_id > ? AND epoch_id <= ?
+              AND active = 1 AND action = ?
+            ORDER BY seq_id ASC
+            """,
+            (show_id, target_epoch_id, current_epoch_id, TombstoneAction.HOLD_LOCK.value),
+        ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def void_active_holds_above_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        show_id: str,
+        target_epoch_id: int,
+    ) -> list[str]:
+        """Deactivate every active tombstone bound to epochs above `target_epoch_id` on `conn`."""
+        rows = conn.execute(
+            """
+            SELECT DISTINCT seat_id FROM seat_tombstones
+            WHERE show_id = ? AND epoch_id > ? AND active = 1
+            ORDER BY seat_id ASC
+            """,
+            (show_id, target_epoch_id),
+        ).fetchall()
+        voided_seats = [str(r["seat_id"]) for r in rows]
+        conn.execute(
+            """
+            UPDATE seat_tombstones
+            SET active = 0
+            WHERE show_id = ? AND epoch_id > ? AND active = 1
+            """,
+            (show_id, target_epoch_id),
+        )
+        conn.execute(
+            "UPDATE show_active_pointer SET tombstone_seq = tombstone_seq + 1 WHERE show_id = ?",
+            (show_id,),
+        )
+        return voided_seats
+
+    def insert_rebound_hold_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        tombstone_id: str,
+        show_id: str,
+        epoch_id: int,
+        seat_id: str,
+        order_ref: str,
+        reason: str,
+        created_ts: float,
+        expires_ts: float,
+    ) -> int:
+        """Insert a preserved-leg hold re-bound to the restored target epoch on `conn`.
+
+        Used by selective rollback for migrated normal-zone orders and split cross-zone legs.
+        The row is written directly (no nested transaction); uniqueness of `tombstone_id`
+        is guaranteed by the deterministic rollback-order id scheme.
+        """
+        cur = conn.execute(
+            """
+            INSERT INTO seat_tombstones (
+                tombstone_id, show_id, epoch_id, seat_id, action,
+                order_ref, reason, active, created_ts, expires_ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                tombstone_id,
+                show_id,
+                epoch_id,
+                seat_id,
+                TombstoneAction.HOLD_LOCK.value,
+                order_ref,
+                reason,
+                created_ts,
+                expires_ts,
+            ),
+        )
+        return int(cur.lastrowid)
 
     def compute_visibility_mask(
         self,

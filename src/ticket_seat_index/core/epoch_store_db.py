@@ -99,12 +99,16 @@ CREATE INDEX IF NOT EXISTS idx_tombstones_show_epoch_seat
 
 CREATE TABLE IF NOT EXISTS rollback_vouchers (
     voucher_id TEXT PRIMARY KEY,
+    rollback_no TEXT,
     show_id TEXT NOT NULL,
     from_epoch_id INTEGER NOT NULL,
     to_epoch_id INTEGER NOT NULL,
     new_version_no INTEGER NOT NULL,
     reason TEXT NOT NULL,
+    scope_mode TEXT NOT NULL DEFAULT 'FULL_EPOCH_VOID',
     restored_seats_json TEXT NOT NULL,
+    seat_results_json TEXT,
+    scope_decision_json TEXT,
     invalidated_fingerprints_json TEXT NOT NULL,
     voucher_digest TEXT NOT NULL,
     created_ts REAL NOT NULL
@@ -205,8 +209,27 @@ class EpochStoreDB:
         conn = self._connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            self._migrate_rollback_voucher_columns(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_rollback_voucher_columns(conn: sqlite3.Connection) -> None:
+        """Add rollback-order idempotency / per-seat ledger columns to pre-feature databases."""
+        existing = {str(row["name"]) for row in conn.execute("PRAGMA table_info(rollback_vouchers)")}
+        additions = {
+            "rollback_no": "TEXT",
+            "scope_mode": "TEXT NOT NULL DEFAULT 'FULL_EPOCH_VOID'",
+            "seat_results_json": "TEXT",
+            "scope_decision_json": "TEXT",
+        }
+        for column, ddl in additions.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE rollback_vouchers ADD COLUMN {column} {ddl}")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_rollback_vouchers_rollback_no "
+            "ON rollback_vouchers(rollback_no) WHERE rollback_no IS NOT NULL"
+        )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

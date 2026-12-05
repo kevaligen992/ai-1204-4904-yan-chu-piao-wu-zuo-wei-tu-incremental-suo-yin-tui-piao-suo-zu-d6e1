@@ -15,6 +15,7 @@ from ticket_seat_index.core.epoch_store_db import EpochStoreDB, load_policy, par
 from ticket_seat_index.hold_tombstone_writer.service import HoldTombstoneWriterService
 from ticket_seat_index.manifest_epoch_switch.service import ManifestEpochSwitchService
 from ticket_seat_index.seat_delta_ingestor.service import SeatDeltaIngestorService
+from ticket_seat_index.seat_rollback_engine.contracts import WrongPriceScope
 from ticket_seat_index.seat_rollback_engine.service import SeatRollbackEngineService
 from ticket_seat_index.ticketing_index_audit.service import TicketingIndexAuditService
 from ticket_seat_index.zone_posting_builder.service import ZonePostingBuilderService
@@ -253,6 +254,21 @@ def build_parser() -> argparse.ArgumentParser:
     rb_p.add_argument("--show-id", default="SH-ARENA-20260718")
     rb_p.add_argument("--target-epoch", type=int, required=True)
     rb_p.add_argument("--reason", default="emergency_operator_rollback")
+    rb_p.add_argument("--rollback-no", default=None, help="Idempotent rollback order number (回滚单号)")
+    rb_p.add_argument(
+        "--scope-mode",
+        default="auto",
+        choices=["auto", "adjudicated", "full-epoch", "full", "wrong-zone", "selective"],
+        help="Blast-radius ruling: auto=system adjudicates; full-epoch=void all version locks; "
+        "wrong-zone=only wrong-price zones with cross-zone order split",
+    )
+    rb_p.add_argument("--wrong-zone", action="append", default=[], help="Erroneous-price zone code (repeatable)")
+    rb_p.add_argument("--wrong-price-band", action="append", default=[], help="Erroneous price band code (repeatable)")
+    rb_p.add_argument("--price-min", type=float, default=None, help="Wrong-price scope lower bound (inclusive)")
+    rb_p.add_argument("--price-max", type=float, default=None, help="Wrong-price scope upper bound (exclusive)")
+    rb_p.add_argument("--wrong-seat", action="append", default=[], help="Explicit affected seat id (repeatable)")
+    rb_p.add_argument("--as-of", default=None, help="Causal adjudication timestamp (ISO-8601)")
+    rb_p.add_argument("--dry-run", action="store_true", help="Adjudicate the rollback scope only; do not switch or issue")
     rb_p.add_argument("--db", default=os.environ.get("TICKET_INDEX_DB", "./data/ticket_seat_index.sqlite3"))
 
     return parser
@@ -302,12 +318,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = resp.to_dict()
     elif args.command == "rollback":
         svc = _build_services(Path(args.db))
-        voucher = svc["rollback"].execute_emergency_rollback(
-            show_id=args.show_id,
-            target_epoch_id=args.target_epoch,
-            reason=args.reason,
-        )
-        payload = voucher.to_dict()
+        scope = None
+        if (
+            args.wrong_zone
+            or args.wrong_price_band
+            or args.price_min is not None
+            or args.price_max is not None
+            or args.wrong_seat
+        ):
+            scope = WrongPriceScope(
+                zone_codes=tuple(args.wrong_zone),
+                price_band_codes=tuple(args.wrong_price_band),
+                price_min_yuan=args.price_min,
+                price_max_yuan=args.price_max,
+                seat_ids=tuple(args.wrong_seat),
+            )
+        if args.dry_run:
+            decision = svc["rollback"].adjudicate_rollback_scope(
+                show_id=args.show_id,
+                target_epoch_id=args.target_epoch,
+                scope=scope,
+                scope_mode=args.scope_mode,
+                as_of_ts=args.as_of,
+            )
+            payload = {"dry_run": True, "scope_decision": decision.to_dict()}
+        else:
+            voucher = svc["rollback"].execute_emergency_rollback(
+                show_id=args.show_id,
+                target_epoch_id=args.target_epoch,
+                reason=args.reason,
+                rollback_no=args.rollback_no,
+                scope=scope,
+                scope_mode=args.scope_mode,
+                as_of_ts=args.as_of,
+            )
+            payload = voucher.to_dict()
     else:
         raise ValueError(f"Unsupported command: {args.command}")
 

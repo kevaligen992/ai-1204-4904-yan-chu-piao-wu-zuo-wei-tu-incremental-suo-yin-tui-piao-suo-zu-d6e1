@@ -12,6 +12,7 @@ from ticket_seat_index.seat_rollback_engine.contracts import (
     CacheGraphCycleError,
     CacheValidationResult,
     RollbackVoucher,
+    SeatRollbackResult,
 )
 
 DEFAULT_STAGE_DAG: dict[str, tuple[str, ...]] = {
@@ -250,60 +251,88 @@ class RollbackExecutor:
             invalidated_downstream=tuple(downstream),
         )
 
+    def collect_invalidate_fingerprints_conn(
+        self,
+        conn: sqlite3.Connection,
+        show_id: str,
+        now_ts: float,
+    ) -> dict[str, str]:
+        """Collect stored fingerprints and mark every stage for `show_id` INVALIDATED on `conn`."""
+        invalidated: dict[str, str] = {}
+        rows = conn.execute(
+            "SELECT stage_name, fingerprint FROM cache_fingerprints WHERE show_id = ?",
+            (show_id,),
+        ).fetchall()
+        for r in rows:
+            invalidated[str(r["stage_name"])] = str(r["fingerprint"])
+        conn.execute(
+            "UPDATE cache_fingerprints SET status = 'INVALIDATED', updated_ts = ? WHERE show_id = ?",
+            (now_ts, show_id),
+        )
+        return invalidated
+
     def invalidate_all_stages(self, show_id: str) -> dict[str, str]:
         """Mark all persisted cache stage fingerprints for `show_id` as INVALIDATED."""
         now_ts = time.time()
-        invalidated: dict[str, str] = {}
         with self.store.transaction() as conn:
-            rows = conn.execute(
-                "SELECT stage_name, fingerprint FROM cache_fingerprints WHERE show_id = ?",
-                (show_id,),
-            ).fetchall()
-            for r in rows:
-                invalidated[str(r["stage_name"])] = str(r["fingerprint"])
-            conn.execute(
-                "UPDATE cache_fingerprints SET status = 'INVALIDATED', updated_ts = ? WHERE show_id = ?",
-                (now_ts, show_id),
-            )
-        return invalidated
+            return self.collect_invalidate_fingerprints_conn(conn, show_id, now_ts)
+
+    @staticmethod
+    def _voucher_insert_params(voucher: RollbackVoucher) -> tuple[Any, ...]:
+        seat_blob = {
+            "restored": list(voucher.restored_seat_ids),
+            "removed": list(voucher.removed_seat_ids),
+            "voided_tombstones": list(voucher.voided_tombstone_seat_ids),
+        }
+        return (
+            voucher.voucher_id,
+            voucher.rollback_no,
+            voucher.show_id,
+            voucher.from_epoch_id,
+            voucher.to_epoch_id,
+            voucher.new_version_no,
+            voucher.reason,
+            voucher.scope_mode,
+            json.dumps(seat_blob, ensure_ascii=False),
+            json.dumps([item.to_dict() for item in voucher.seat_results], ensure_ascii=False),
+            json.dumps(voucher.scope_decision or {}, ensure_ascii=False),
+            json.dumps(voucher.invalidated_fingerprints, ensure_ascii=False),
+            voucher.voucher_digest,
+            voucher.created_ts,
+        )
+
+    def insert_voucher_conn(self, conn: sqlite3.Connection, voucher: RollbackVoucher) -> None:
+        """Insert a signed rollback voucher on an externally owned transaction connection."""
+        conn.execute(
+            """
+            INSERT INTO rollback_vouchers (
+                voucher_id, rollback_no, show_id, from_epoch_id, to_epoch_id, new_version_no,
+                reason, scope_mode, restored_seats_json, seat_results_json, scope_decision_json,
+                invalidated_fingerprints_json, voucher_digest, created_ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            self._voucher_insert_params(voucher),
+        )
 
     def persist_voucher(self, voucher: RollbackVoucher) -> None:
-        """Persist a signed RollbackVoucher into SQLite WAL."""
+        """Persist a signed RollbackVoucher into SQLite WAL in its own transaction."""
         with self.store.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO rollback_vouchers (
-                    voucher_id, show_id, from_epoch_id, to_epoch_id, new_version_no,
-                    reason, restored_seats_json, invalidated_fingerprints_json,
-                    voucher_digest, created_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    voucher.voucher_id,
-                    voucher.show_id,
-                    voucher.from_epoch_id,
-                    voucher.to_epoch_id,
-                    voucher.new_version_no,
-                    voucher.reason,
-                    json.dumps(
-                        {
-                            "restored": list(voucher.restored_seat_ids),
-                            "removed": list(voucher.removed_seat_ids),
-                            "voided_tombstones": list(voucher.voided_tombstone_seat_ids),
-                        },
-                        ensure_ascii=False,
-                    ),
-                    json.dumps(voucher.invalidated_fingerprints, ensure_ascii=False),
-                    voucher.voucher_digest,
-                    voucher.created_ts,
-                ),
-            )
+            self.insert_voucher_conn(conn, voucher)
+
+    def get_voucher_by_rollback_no(self, rollback_no: str) -> RollbackVoucher | None:
+        """Return the voucher already issued for a rollback order number (idempotency lookup)."""
+        with self.store.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM rollback_vouchers WHERE rollback_no = ?",
+                (rollback_no,),
+            ).fetchone()
+            return _row_to_voucher(row) if row is not None else None
 
     def list_vouchers(self, show_id: str) -> list[RollbackVoucher]:
         """List all persisted emergency rollback vouchers for `show_id`."""
         with self.store.read_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM rollback_vouchers WHERE show_id = ? ORDER BY created_ts ASC",
+                "SELECT * FROM rollback_vouchers WHERE show_id = ? ORDER BY created_ts ASC, voucher_id ASC",
                 (show_id,),
             ).fetchall()
             return [_row_to_voucher(r) for r in rows]
@@ -312,16 +341,36 @@ class RollbackExecutor:
 def _row_to_voucher(row: sqlite3.Row) -> RollbackVoucher:
     seat_blob: dict[str, Any] = json.loads(str(row["restored_seats_json"]))
     fp_blob: dict[str, str] = json.loads(str(row["invalidated_fingerprints_json"]))
+    row_keys = set(row.keys())
+
+    seat_results: tuple[SeatRollbackResult, ...] = ()
+    scope_decision: dict[str, Any] = {}
+    scope_mode = "FULL_EPOCH_VOID"
+    rollback_no: str | None = None
+    if "rollback_no" in row_keys:
+        rollback_no = row["rollback_no"]
+    if "scope_mode" in row_keys and row["scope_mode"] is not None:
+        scope_mode = str(row["scope_mode"])
+    if "seat_results_json" in row_keys and row["seat_results_json"]:
+        raw_results = json.loads(str(row["seat_results_json"]))
+        seat_results = tuple(SeatRollbackResult.from_dict(item) for item in raw_results)
+    if "scope_decision_json" in row_keys and row["scope_decision_json"]:
+        scope_decision = json.loads(str(row["scope_decision_json"]))
+
     return RollbackVoucher(
         voucher_id=str(row["voucher_id"]),
+        rollback_no=str(rollback_no) if rollback_no is not None else None,
         show_id=str(row["show_id"]),
         from_epoch_id=int(row["from_epoch_id"]),
         to_epoch_id=int(row["to_epoch_id"]),
         new_version_no=int(row["new_version_no"]),
         reason=str(row["reason"]),
+        scope_mode=scope_mode,
         restored_seat_ids=tuple(seat_blob.get("restored", [])),
         removed_seat_ids=tuple(seat_blob.get("removed", [])),
         voided_tombstone_seat_ids=tuple(seat_blob.get("voided_tombstones", [])),
+        seat_results=seat_results,
+        scope_decision=scope_decision,
         invalidated_fingerprints=fp_blob,
         voucher_digest=str(row["voucher_digest"]),
         created_ts=float(row["created_ts"]),

@@ -10,7 +10,10 @@ from typing import Sequence
 from ticket_seat_index.core.epoch_store_db import EpochStoreDB, canonical_sha256
 from ticket_seat_index.hold_tombstone_writer.contracts import TombstoneAction, TombstoneRecord
 from ticket_seat_index.manifest_epoch_switch.contracts import EpochManifest
-from ticket_seat_index.seat_rollback_engine.contracts import RollbackVoucher
+from ticket_seat_index.seat_rollback_engine.contracts import (
+    RollbackVoucher,
+    rollback_voucher_digest_payload,
+)
 from ticket_seat_index.ticketing_index_audit.contracts import (
     ConservationAuditReport,
     EpochLineageStep,
@@ -54,22 +57,10 @@ def trace_active_lineage(
 
 
 def verify_voucher_integrity(vouchers: Sequence[RollbackVoucher]) -> list[VoucherCheckResult]:
-    """Recompute canonical SHA-256 digest of every rollback voucher to detect tampering."""
+    """Recompute the canonical SHA-256 digest of every rollback voucher to detect tampering."""
     results: list[VoucherCheckResult] = []
     for voucher in vouchers:
-        recomputed = canonical_sha256(
-            {
-                "show_id": voucher.show_id,
-                "from_epoch_id": voucher.from_epoch_id,
-                "to_epoch_id": voucher.to_epoch_id,
-                "new_version_no": voucher.new_version_no,
-                "reason": voucher.reason,
-                "restored_seat_ids": list(voucher.restored_seat_ids),
-                "removed_seat_ids": list(voucher.removed_seat_ids),
-                "voided_tombstone_seat_ids": list(voucher.voided_tombstone_seat_ids),
-                "invalidated_fingerprints": dict(voucher.invalidated_fingerprints),
-            }
-        )
+        recomputed = canonical_sha256(rollback_voucher_digest_payload(voucher))
         results.append(
             VoucherCheckResult(
                 voucher_id=voucher.voucher_id,

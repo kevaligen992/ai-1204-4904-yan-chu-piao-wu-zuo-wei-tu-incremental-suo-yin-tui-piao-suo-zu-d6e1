@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from dataclasses import dataclass
 from typing import Sequence
 
 from ticket_seat_index.core.epoch_store_db import EpochStoreDB
@@ -13,9 +14,23 @@ from ticket_seat_index.manifest_epoch_switch.contracts import (
     EpochManifest,
     EpochStatus,
     PublishDecision,
+    RolledBackEpochReactivatedError,
     StaleVersionError,
 )
 from ticket_seat_index.zone_posting_builder.contracts import ZonePostingSegment
+
+
+@dataclass(frozen=True)
+class RevertContext:
+    """Validated revert plan bound to an open SQLite write transaction connection."""
+
+    show_id: str
+    target_epoch_id: int
+    current_epoch_id: int
+    actual_version: int
+    tombstone_seq: int
+    target_row: sqlite3.Row
+    from_row: sqlite3.Row
 
 
 def intervals_overlap_half_open(start_a: float, end_a: float, start_b: float, end_b: float) -> bool:
@@ -241,6 +256,121 @@ class EpochCoordinator:
                 actual_version=new_version,
             )
 
+    def load_segment_conn(self, conn: sqlite3.Connection, epoch_id: int) -> ZonePostingSegment | None:
+        """Deserialize the immutable segment for `epoch_id` from an existing connection."""
+        row = conn.execute(
+            "SELECT segment_json FROM epoch_segments WHERE epoch_id = ?",
+            (epoch_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return ZonePostingSegment.from_dict(json.loads(str(row["segment_json"])))
+
+    def prepare_revert_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        show_id: str,
+        target_epoch_id: int,
+        expected_version: int | None = None,
+    ) -> RevertContext:
+        """Validate a revert against the open transaction without mutating anything.
+
+        Enforces CAS version, strictly-earlier target, target existence, and the terminal
+        rule that an already ``ROLLED_BACK`` historical epoch can never be switched back to.
+        """
+        ptr = conn.execute(
+            "SELECT active_epoch_id, version_no, tombstone_seq FROM show_active_pointer WHERE show_id = ?",
+            (show_id,),
+        ).fetchone()
+        if ptr is None:
+            raise ValueError(f"No active epoch pointer found for show_id={show_id}")
+
+        current_epoch_id = int(ptr["active_epoch_id"])
+        actual_version = int(ptr["version_no"])
+        tomb_seq = int(ptr["tombstone_seq"])
+
+        if expected_version is not None and expected_version != actual_version:
+            raise StaleVersionError(show_id, expected_version, actual_version)
+        if target_epoch_id >= current_epoch_id:
+            raise ValueError(
+                f"target_epoch_id={target_epoch_id} must be earlier than active epoch_id={current_epoch_id}"
+            )
+
+        target_row = conn.execute(
+            "SELECT * FROM index_epochs WHERE epoch_id = ? AND show_id = ?",
+            (target_epoch_id, show_id),
+        ).fetchone()
+        if target_row is None:
+            raise ValueError(f"Target epoch_id={target_epoch_id} not found for show_id={show_id}")
+
+        if EpochStatus(str(target_row["status"])) == EpochStatus.ROLLED_BACK:
+            raise RolledBackEpochReactivatedError(show_id, target_epoch_id)
+
+        from_row = conn.execute(
+            "SELECT * FROM index_epochs WHERE epoch_id = ?",
+            (current_epoch_id,),
+        ).fetchone()
+        if from_row is None:
+            raise ValueError(f"Active epoch_id={current_epoch_id} row missing for show_id={show_id}")
+
+        return RevertContext(
+            show_id=show_id,
+            target_epoch_id=target_epoch_id,
+            current_epoch_id=current_epoch_id,
+            actual_version=actual_version,
+            tombstone_seq=tomb_seq,
+            target_row=target_row,
+            from_row=from_row,
+        )
+
+    def apply_revert_conn(
+        self,
+        conn: sqlite3.Connection,
+        ctx: RevertContext,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[EpochManifest, EpochManifest, int]:
+        """Apply a validated revert context on the open connection (statuses + pointer CAS advance)."""
+        now = now_ts if now_ts is not None else time.time()
+        conn.execute(
+            """
+            UPDATE index_epochs
+            SET status = ?
+            WHERE show_id = ? AND epoch_id > ? AND epoch_id <= ?
+            """,
+            (
+                EpochStatus.ROLLED_BACK.value,
+                ctx.show_id,
+                ctx.target_epoch_id,
+                ctx.current_epoch_id,
+            ),
+        )
+        conn.execute(
+            "UPDATE index_epochs SET status = ? WHERE epoch_id = ?",
+            (EpochStatus.ACTIVE.value, ctx.target_epoch_id),
+        )
+
+        new_version = ctx.actual_version + 1
+        conn.execute(
+            """
+            UPDATE show_active_pointer
+            SET active_epoch_id = ?, version_no = ?, updated_at_ts = ?
+            WHERE show_id = ?
+            """,
+            (ctx.target_epoch_id, new_version, now, ctx.show_id),
+        )
+
+        refreshed_target = conn.execute(
+            "SELECT * FROM index_epochs WHERE epoch_id = ?",
+            (ctx.target_epoch_id,),
+        ).fetchone()
+        return (
+            _row_to_manifest(ctx.from_row, tombstone_seq=ctx.tombstone_seq),
+            _row_to_manifest(refreshed_target, tombstone_seq=ctx.tombstone_seq),
+            new_version,
+        )
+
     def revert_active_pointer(
         self,
         *,
@@ -249,67 +379,11 @@ class EpochCoordinator:
         expected_version: int | None = None,
     ) -> tuple[EpochManifest, EpochManifest, int]:
         """Atomically revert the active epoch pointer to an earlier valid epoch."""
-        now_ts = time.time()
         with self.store.transaction() as conn:
-            ptr = conn.execute(
-                "SELECT active_epoch_id, version_no, tombstone_seq FROM show_active_pointer WHERE show_id = ?",
-                (show_id,),
-            ).fetchone()
-            if ptr is None:
-                raise ValueError(f"No active epoch pointer found for show_id={show_id}")
-
-            current_epoch_id = int(ptr["active_epoch_id"])
-            actual_version = int(ptr["version_no"])
-            tomb_seq = int(ptr["tombstone_seq"])
-
-            if expected_version is not None and expected_version != actual_version:
-                raise StaleVersionError(show_id, expected_version, actual_version)
-            if target_epoch_id >= current_epoch_id:
-                raise ValueError(
-                    f"target_epoch_id={target_epoch_id} must be earlier than active epoch_id={current_epoch_id}"
-                )
-
-            target_row = conn.execute(
-                "SELECT * FROM index_epochs WHERE epoch_id = ? AND show_id = ?",
-                (target_epoch_id, show_id),
-            ).fetchone()
-            if target_row is None:
-                raise ValueError(f"Target epoch_id={target_epoch_id} not found for show_id={show_id}")
-
-            from_row = conn.execute(
-                "SELECT * FROM index_epochs WHERE epoch_id = ?",
-                (current_epoch_id,),
-            ).fetchone()
-
-            conn.execute(
-                """
-                UPDATE index_epochs
-                SET status = ?
-                WHERE show_id = ? AND epoch_id > ? AND epoch_id <= ?
-                """,
-                (EpochStatus.ROLLED_BACK.value, show_id, target_epoch_id, current_epoch_id),
+            ctx = self.prepare_revert_conn(
+                conn,
+                show_id=show_id,
+                target_epoch_id=target_epoch_id,
+                expected_version=expected_version,
             )
-            conn.execute(
-                "UPDATE index_epochs SET status = ? WHERE epoch_id = ?",
-                (EpochStatus.ACTIVE.value, target_epoch_id),
-            )
-
-            new_version = actual_version + 1
-            conn.execute(
-                """
-                UPDATE show_active_pointer
-                SET active_epoch_id = ?, version_no = ?, updated_at_ts = ?
-                WHERE show_id = ?
-                """,
-                (target_epoch_id, new_version, now_ts, show_id),
-            )
-
-            refreshed_target = conn.execute(
-                "SELECT * FROM index_epochs WHERE epoch_id = ?",
-                (target_epoch_id,),
-            ).fetchone()
-            return (
-                _row_to_manifest(from_row, tombstone_seq=tomb_seq),
-                _row_to_manifest(refreshed_target, tombstone_seq=tomb_seq),
-                new_version,
-            )
+            return self.apply_revert_conn(conn, ctx)

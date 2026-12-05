@@ -37,6 +37,18 @@ class StaleVersionError(RuntimeError):
         self.actual_version = actual_version
 
 
+class RolledBackEpochReactivatedError(ValueError):
+    """Raised when a rollback targets a historical epoch already marked ROLLED_BACK (terminal)."""
+
+    def __init__(self, show_id: str, epoch_id: int) -> None:
+        super().__init__(
+            f"Epoch {epoch_id} of show={show_id} is already ROLLED_BACK and must never be switched back"
+        )
+        self.reason_code = "ROLLED_BACK_EPOCH_NOT_REACTIVATABLE"
+        self.show_id = show_id
+        self.epoch_id = epoch_id
+
+
 @dataclass(frozen=True)
 class EpochManifest:
     """Persisted metadata record for one generational concert seat index epoch."""

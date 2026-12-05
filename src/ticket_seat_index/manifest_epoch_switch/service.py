@@ -87,6 +87,36 @@ class ManifestEpochSwitchService:
             expected_version=expected_version,
         )
 
+    def prepare_revert_conn(
+        self,
+        conn: Any,
+        *,
+        show_id: str,
+        target_epoch_id: int,
+        expected_version: int | None = None,
+    ) -> Any:
+        """Validate a revert inside an externally owned SQLite transaction (atomic rollback order)."""
+        return self._coordinator.prepare_revert_conn(
+            conn,
+            show_id=show_id,
+            target_epoch_id=target_epoch_id,
+            expected_version=expected_version,
+        )
+
+    def apply_revert_conn(
+        self,
+        conn: Any,
+        ctx: Any,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[EpochManifest, EpochManifest, int]:
+        """Apply a validated revert context on the externally owned transaction connection."""
+        return self._coordinator.apply_revert_conn(conn, ctx, now_ts=now_ts)
+
+    def load_segment_conn(self, conn: Any, epoch_id: int) -> ZonePostingSegment | None:
+        """Load an immutable segment using an existing transaction connection."""
+        return self._coordinator.load_segment_conn(conn, epoch_id)
+
     def check_window_conflicts(
         self,
         show_id: str,

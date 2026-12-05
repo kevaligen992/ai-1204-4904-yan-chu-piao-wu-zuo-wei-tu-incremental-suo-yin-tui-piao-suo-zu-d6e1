@@ -39,9 +39,22 @@ PYTHONPATH=src python3 -m ticket_seat_index.cli publish --deltas sample_data/ini
 # 执行活跃世代检索
 PYTHONPATH=src python3 -m ticket_seat_index.cli search --query "内场 前排 无遮挡" --max-price 1280
 
-# 触发紧急回滚
+# 触发紧急回滚（历史默认：全量作废目标版次之后的全部锁座）
 PYTHONPATH=src python3 -m ticket_seat_index.cli rollback --target-epoch 1 --reason "batch_lock_timeout"
+
+# 错价误放：系统裁定波及范围——仅撤回错价区 A1 的锁座，跨区联票自动拆单，
+# 凭证按席位回传回滚结果与可再售状态；同一回滚单号重试不重复签发凭证
+PYTHONPATH=src python3 -m ticket_seat_index.cli rollback \
+  --target-epoch 1 --rollback-no RB-20260601-0001 \
+  --scope-mode wrong-zone --wrong-zone A1 \
+  --as-of 2026-06-01T13:10:00Z --reason "wrong_price_misrelease"
+
+# 只预演波及范围裁定（不落库、不切换、不签发）
+PYTHONPATH=src python3 -m ticket_seat_index.cli rollback --target-epoch 1 \
+  --scope-mode wrong-zone --wrong-price-band PB_LOW --dry-run
 ```
+
+回滚凭证 `RollbackVoucher` 新增 `rollback_no`、`scope_mode`、`scope_decision`（裁定码、波及座区、拆单清单、汇总计数）与 `seat_results[]`（每席 `outcome` / `resaleable` / `resale_status` / `split_order_ref` / `new_tombstone_id`）。回滚订单的世代切换、墓碑作废与拆单迁移、缓存失效、凭证落盘在同一个 SQLite 事务内完成，任一步失败整体回滚；已 `ROLLED_BACK` 的历史版次禁止再次切回。契约详见 [docs/SPEC.md](docs/SPEC.md#41-错价误放紧急回滚波及范围裁定按席位凭证与幂等)。
 
 ### 3. 启动 HTTP API 服务
 
@@ -55,6 +68,12 @@ PYTHONPATH=src python3 -m ticket_seat_index.api --host 0.0.0.0 --port 8000
 docker compose up --build -d
 curl http://127.0.0.1:18204/healthz
 curl http://127.0.0.1:18204/routes
+curl -s -X POST http://127.0.0.1:18204/api/rollback/execute \
+  -H 'Content-Type: application/json' \
+  -d '{"show_id":"SH-ARENA-20260718","target_epoch_id":1,"rollback_no":"RB-0001",
+       "scope_mode":"wrong_zone","scope":{"zone_codes":["A1"]},"as_of_ts":"2026-06-01T13:10:00Z"}'
+# 幂等查询已签发凭证：GET /api/rollback/orders?rollback_no=RB-0001
+# 只读裁定预演：POST /api/rollback/adjudicate；凭证列表：GET /api/rollback/vouchers?show_id=...
 ```
 
 ## 文档索引
