@@ -1,0 +1,2 @@
+# Python 3.11 stdlib-only runtime.
+# No third-party packages are required; do not install external dependencies.

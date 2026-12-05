@@ -1,0 +1,32 @@
+{
+  "show_id": "SH-ARENA-20260718",
+  "queries": [
+    {
+      "query_id": "q-floor-clear",
+      "query_text": "内场 前排 无遮挡 正对主舞台",
+      "target_price_yuan": 1300,
+      "max_price_yuan": 1900,
+      "require_accessibility": false,
+      "top_k": 5,
+      "relevant_seat_ids": ["A1-R01-S02", "A1-R02-S05", "A2-R04-S09", "A2-R04-S08"]
+    },
+    {
+      "query_id": "q-accessible-stand",
+      "query_text": "看台 无障碍通道 无遮挡",
+      "target_price_yuan": 700,
+      "max_price_yuan": 1100,
+      "require_accessibility": true,
+      "top_k": 5,
+      "relevant_seat_ids": ["C1-R03-S19", "B1-R02-S12"]
+    },
+    {
+      "query_id": "q-empty-miss",
+      "query_text": "包厢 星空露台 私人管家",
+      "target_price_yuan": 5000,
+      "max_price_yuan": 9000,
+      "require_accessibility": false,
+      "top_k": 5,
+      "relevant_seat_ids": []
+    }
+  ]
+}

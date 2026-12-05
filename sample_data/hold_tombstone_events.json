@@ -1,0 +1,41 @@
+{
+  "show_id": "SH-ARENA-20260718",
+  "events": [
+    {
+      "tombstone_id": "tb-hold-001",
+      "seat_id": "A1-R01-S01",
+      "action": "HOLD_LOCK",
+      "order_ref": "ORD-20260601-8801",
+      "reason": "payment_checkout_lock",
+      "created_ts": "2026-06-01T13:05:00Z",
+      "ttl_seconds": 900
+    },
+    {
+      "tombstone_id": "tb-hold-002",
+      "seat_id": "A2-R04-S08",
+      "action": "HOLD_LOCK",
+      "order_ref": "ORD-20260601-8802",
+      "reason": "payment_checkout_lock",
+      "created_ts": "2026-06-01T13:06:00Z",
+      "ttl_seconds": 900
+    },
+    {
+      "tombstone_id": "tb-refund-001",
+      "seat_id": "A2-R04-S08",
+      "action": "REFUND_RELEASE",
+      "order_ref": "ORD-20260601-8802",
+      "reason": "user_cancelled_before_pay",
+      "created_ts": "2026-06-01T13:08:00Z",
+      "ttl_seconds": 0
+    },
+    {
+      "tombstone_id": "tb-hold-003",
+      "seat_id": "B2-R06-S05",
+      "action": "HOLD_LOCK",
+      "order_ref": "ORD-20260601-8803",
+      "reason": "group_seat_reserve",
+      "created_ts": "2026-06-01T13:09:00Z",
+      "ttl_seconds": 600
+    }
+  ]
+}

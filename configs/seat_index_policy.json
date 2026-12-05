@@ -1,0 +1,34 @@
+{
+  "code_revision": "rev-2026-seat-v1",
+  "bm25": {
+    "k1": 1.35,
+    "b": 0.72,
+    "idf_floor": 0.05,
+    "logit_temperature": 1.0
+  },
+  "fusion": {
+    "rrf_k": 40,
+    "bm25_weight": 0.55,
+    "attribute_weight": 0.45,
+    "ips_decay_gamma": 0.65,
+    "min_propensity": 0.12
+  },
+  "tombstone": {
+    "default_hold_ttl_seconds": 900,
+    "max_hold_ttl_seconds": 7200
+  },
+  "rollback": {
+    "require_conservation_pass": true,
+    "invalidate_downstream_stages": [
+      "segment_postings",
+      "attribute_stats",
+      "query_rank_cache"
+    ]
+  },
+  "price_bands": [
+    {"code": "PB_LOW", "min_yuan": 0, "max_yuan": 480},
+    {"code": "PB_MID", "min_yuan": 480, "max_yuan": 980},
+    {"code": "PB_HIGH", "min_yuan": 980, "max_yuan": 1680},
+    {"code": "PB_VIP", "min_yuan": 1680, "max_yuan": 99999}
+  ]
+}

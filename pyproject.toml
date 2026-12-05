@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ticket-seat-index"
+version = "1.0.0"
+description = "Concert ticketing incremental seat-map inverted index with atomic epoch switch and hold-tombstone rollback"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

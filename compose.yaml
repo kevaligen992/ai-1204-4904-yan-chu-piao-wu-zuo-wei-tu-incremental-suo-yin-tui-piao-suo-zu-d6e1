@@ -1,0 +1,19 @@
+services:
+  ticket-seat-index:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ticket-seat-index-4904
+    ports:
+      - "18204:8000"
+    environment:
+      TICKET_INDEX_HOST: "0.0.0.0"
+      TICKET_INDEX_PORT: "8000"
+      TICKET_INDEX_DB: "/app/data/ticket_seat_index.sqlite3"
+      TICKET_INDEX_POLICY: "/app/configs/seat_index_policy.json"
+    volumes:
+      - seat_index_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  seat_index_data:
